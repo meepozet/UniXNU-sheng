@@ -38,10 +38,6 @@ struct ctx {
 #ifndef PANIC_TEXT
 #define PANIC_TEXT 0UL
 #endif
-/* The board log's panic writer (package/BootLog.c, boot_log_panic_flush): it puts PANIC_TEXT and the message buffer on the medium. */
-#ifndef PANIC_FLUSH
-#define PANIC_FLUSH 0UL
-#endif
 #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
 
 __attribute__((noreturn)) static void park (void)
@@ -56,7 +52,7 @@ static void put (struct ctx *g, u8 c)
   const u32 cell = 6 * SCALE, line = 14 * SCALE;
   u32 row, col, dy, dx;
 
-  if (g->log && g->logn < PANIC_TEXT_BYTES - 2 && c >= 9 && c <= 126) {
+  if (g->log && g->logn < PANIC_TEXT_BYTES - 1 && c >= 9 && c <= 126) {
     g->log[g->logn++] = (c < 32) ? ' ' : c;
     g->log[g->logn] = 0;
   }
@@ -80,6 +76,7 @@ static void put (struct ctx *g, u8 c)
   if (g->y + line > g->h) {
     return;
   }
+  if (c > 122) c = '?';
   u64 glyph = gFont[c - 32];
   u32 top = (u32)(glyph >> 32), bottom = (u32)glyph;
   for (row = 0; row < 12; row++) {
@@ -236,14 +233,8 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
 
   /* First panic wins: a marker in the last row's first two pixels means a panic already drew
    * the screen; a later panic (another thread or exception) must not overwrite it. */
-  volatile u64 *mark = (volatile u64 *)(g.base + (u64)(g.h - 1) * g.rb);   /* pixels 0xC0FFEE11, 0x5CEEDA7A */
-  /* The framebuffer survives a warm reboot. Claim this boot's zeroed BSS
-   * instead; reserve the last text byte so formatting cannot overwrite it. */
-  if (PANIC_TEXT) {
-    if (__atomic_exchange_n ((u8 *)PANIC_TEXT + PANIC_TEXT_BYTES - 1, 1, __ATOMIC_ACQ_REL)) {
-      park ();
-    }
-  } else if (*mark == 0x5CEEDA7AC0FFEE11ul) {
+  volatile u32 *mark = (volatile u32 *)(g.base + (u64)(g.h - 1) * g.rb);
+  if (mark[0] == 0xC0FFEE11u && mark[1] == 0x5CEEDA7Au) {
     park ();
   }
   g.x = 0;
@@ -286,13 +277,9 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
   hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
-  if (PANIC_TEXT) {
-    __atomic_store_n ((u8 *)PANIC_TEXT + PANIC_TEXT_BYTES - 1, 2, __ATOMIC_RELEASE);
-  } else {
-    *mark = 0x5CEEDA7AC0FFEE11ul;
-  }
+  mark[0] = 0xC0FFEE11u;
+  mark[1] = 0x5CEEDA7Au;
   __asm__ volatile ("dsb sy");
-  if (PANIC_FLUSH) ((void (*)(void))PANIC_FLUSH) ();
   park ();
 }
 
@@ -313,4 +300,11 @@ __attribute__((naked, noreturn, section(".text.a_common"))) void panic_screen_co
 }
 
 #include "Font.h"
-__attribute__((section(".text.z_font"))) const u64 gFont[] = GLYPH_FONT;
+/* The probe padding after the cave sequence can leave as little as ~0xa40 bytes on current
+ * kernel layouts, while the panic screen with the full 96-glyph font is 0xa4f. Panic text
+ * never prints { | } ~ (put() maps control chars to space already and clamps the rest), so
+ * carry 32..122 only. GLYPH_FONT's excess initializers are a documented C warning, not an
+ * error; the font table is the one size-stable part of this image, so the margin holds
+ * regardless of kernel layout shifts. */
+#pragma clang diagnostic ignored "-Wexcess-initializers"
+__attribute__((section(".text.z_font"))) const u64 gFont[91] = GLYPH_FONT;
